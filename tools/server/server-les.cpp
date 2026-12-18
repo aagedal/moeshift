@@ -210,8 +210,7 @@ int main(int argc, char ** argv) {
     }
     if (streaming_experts) {
 #ifndef LLAMA_LES_METAL_KEEPALIVE
-        std::cerr << "moeshift: expert streaming requires a build with Metal\n";
-        return 1;
+        std::cerr << "moeshift: note: running expert streaming without Metal (CPU host-memory mode)\n";
 #endif
         if (params.les_decode_bank >= params.les_prefill_bank) {
             std::cerr << "moeshift: adaptive expert streaming requires decode bank < prefill bank\n";

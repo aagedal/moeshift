@@ -2929,7 +2929,9 @@ void llama_moe_slot_runtime::set_adaptive_phase(bool decode) {
         std::vector<size_t> offsets, sizes;
         for (const auto & range : ranges) { offsets.push_back(range.first); sizes.push_back(range.second); }
         auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer.first));
-        if (!dev) throw std::runtime_error("adaptive LES cannot release/restore expert Metal memory");
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
         using ranges_fn = bool (*)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t);
         auto fn = (ranges_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
             "ggml_backend_metal_buffer_active_ranges");

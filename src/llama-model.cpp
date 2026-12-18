@@ -1782,14 +1782,26 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
     }();
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
-    if (it == pimpl->alloc_only_buft.end() || disabled) {
+    if (disabled) {
         return create_tensor(ml, tn, ne, flags);
     }
 
-    static std::map<ggml_backend_dev_t, buft_list_t> lists;
-    buft_list_t & list = lists[dev];
+    ggml_backend_dev_t target_dev = dev;
+    ggml_backend_buffer_type_t target_buft = nullptr;
+    if (it != pimpl->alloc_only_buft.end()) {
+        target_buft = it->second;
+    } else if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        // CPU fallback: use plain host-addressable CPU memory rather than CPU_REPACK so preadv slots work on CPU.
+        target_dev  = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        target_buft = ggml_backend_cpu_buffer_type();
+    } else {
+        return create_tensor(ml, tn, ne, flags);
+    }
+
+    static std::map<ggml_backend_buffer_type_t, buft_list_t> lists;
+    buft_list_t & list = lists[target_buft];
     if (list.empty()) {
-        list.emplace_back(dev, it->second);
+        list.emplace_back(target_dev, target_buft);
     }
 
     return ml.create_tensor(
