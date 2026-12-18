@@ -165,9 +165,10 @@ int main(int argc, char ** argv) {
     params.hostname = "127.0.0.1";
     setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
 
-    params.speculative = {};
     if (use_mtp) {
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    } else {
+        params.speculative = {};
     }
     const bool streaming_experts = !params.moe_experts.empty();
     bool packed_qwen4 = false;
@@ -199,8 +200,8 @@ int main(int argc, char ** argv) {
                 std::cerr << "moeshift: Qwen4 IQ3_XXS draft-mtp n_max=2 (explicit)\n";
             }
         }
-        if (use_mtp && arch != LLM_ARCH_QWEN4EXP) {
-            std::cerr << "moeshift: spec-type draft-mtp requires a qwen4exp GGUF model\n";
+        if (use_mtp && arch != LLM_ARCH_QWEN4EXP && arch != LLM_ARCH_NEMOCHONK) {
+            std::cerr << "moeshift: spec-type draft-mtp requires a qwen4exp or nemochonk GGUF model\n";
             return 1;
         }
         if (streaming_experts && !llm_arch_supports_les(arch)) {

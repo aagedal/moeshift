@@ -933,22 +933,106 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
 // mtmd_image_preprocessor_longest_edge
 //
 
+// cv2.INTER_CUBIC on float32 pixels, without antialiasing or clipping, followed by mean/std normalization
+static void resize_bicubic_opencv_to_f32(
+        const clip_image_u8 & src,
+        clip_image_f32 & dst,
+        const clip_image_size & size,
+        const float mean[3],
+        const float std[3]) {
+    dst.nx = size.width;
+    dst.ny = size.height;
+    dst.buf.resize(3 * (size_t) size.width * (size_t) size.height);
+    if (src.nx == size.width && src.ny == size.height) {
+        for (size_t i = 0; i < src.buf.size(); ++i) {
+            const int c = (int) (i % 3);
+            dst.buf[i] = (static_cast<float>(src.buf[i]) / 255.0f - mean[c]) / std[c];
+        }
+        return;
+    }
+
+    struct filter {
+        int idx[4];
+        float w[4];
+    };
+    auto filters = [](int in, int out) {
+        std::vector<filter> result(out);
+        const double scale = double(in) / out;
+        constexpr float a = -0.75f;
+        for (int i = 0; i < out; ++i) {
+            const float pos = (float) ((i + 0.5) * scale - 0.5);
+            const int base = (int) std::floor(pos);
+            const float x = pos - base;
+            const float y = 1.0f - x;
+            auto & f = result[i];
+            for (int j = 0; j < 4; ++j) {
+                f.idx[j] = std::max(0, std::min(base + j - 1, in - 1));
+            }
+            f.w[0] = a * x * y * y;
+            f.w[1] = ((a + 2) * x - (a + 3)) * x * x + 1;
+            f.w[2] = ((a + 2) * y - (a + 3)) * y * y + 1;
+            f.w[3] = 1 - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+
+    const auto cols = filters(src.nx, size.width);
+    const auto rows = filters(src.ny, size.height);
+    size_t offset = 0;
+    for (const auto & row : rows) {
+        for (const auto & col : cols) {
+            float rgb[3] = {};
+            for (int j = 0; j < 4; ++j) {
+                for (int i = 0; i < 4; ++i) {
+                    const size_t px = 3 * ((size_t) row.idx[j] * (size_t) src.nx + (size_t) col.idx[i]);
+                    const float w = col.w[i] * row.w[j];
+                    for (int c = 0; c < 3; ++c) {
+                        rgb[c] += src.buf[px + c] * w;
+                    }
+                }
+            }
+            for (int c = 0; c < 3; ++c) {
+                dst.buf[offset++] = (rgb[c] / 255.0f - mean[c]) / std[c];
+            }
+        }
+    }
+}
+
 bool mtmd_image_preprocessor_longest_edge::preprocess(const clip_image_u8 & img, clip_image_f32_batch & output) {
     GGML_ASSERT(hparams.image_longest_edge > 0);
-    clip_image_u8 resized_image;
-    const clip_image_size original_size{img.nx, img.ny};
-    // the original pixtral model doesn't have n_merge
+    clip_image_size size{img.nx, img.ny};
     const int cur_merge = hparams.n_merge == 0 ? 1 : hparams.n_merge;
-    const clip_image_size target_size = img_tool::calc_size_preserved_ratio(
-        original_size,
-        hparams.patch_size * cur_merge,
-        hparams.image_longest_edge);
-    img_tool::resize(img, resized_image, target_size,
-                        hparams.image_resize_algo,
-                        hparams.image_resize_pad,
-                        hparams.image_pad_color);
+    const int align = hparams.patch_size * cur_merge;
+    clip_image_size target_size;
+    if (hparams.image_floor_before_align || hparams.image_round_half_even) {
+        const double ratio = double(std::max(size.width, size.height)) / hparams.image_longest_edge;
+        if (ratio > 1.0) {
+            auto resize_edge = [&](int edge) {
+                if (hparams.image_round_half_even) {
+                    return std::max(1, static_cast<int>(std::nearbyint(edge / ratio)));
+                }
+                return static_cast<int>(std::floor(edge / ratio));
+            };
+            size.width  = resize_edge(size.width);
+            size.height = resize_edge(size.height);
+        }
+        target_size.width  = ((size.width  + align - 1) / align) * align;
+        target_size.height = ((size.height + align - 1) / align) * align;
+    } else {
+        target_size = img_tool::calc_size_preserved_ratio(size, align, hparams.image_longest_edge);
+    }
+
     clip_image_f32_ptr img_f32(clip_image_f32_init());
-    img_u8_to_f32(resized_image, *img_f32, hparams.image_mean, hparams.image_std);
+    if (hparams.image_resize_algo == RESIZE_ALGO_BICUBIC_OPENCV) {
+        resize_bicubic_opencv_to_f32(img, *img_f32, target_size, hparams.image_mean, hparams.image_std);
+    } else {
+        clip_image_u8 resized_image;
+        img_tool::resize(img, resized_image, target_size,
+                            hparams.image_resize_algo,
+                            hparams.image_resize_pad,
+                            hparams.image_pad_color);
+        img_u8_to_f32(resized_image, *img_f32, hparams.image_mean, hparams.image_std);
+    }
     output.entries.push_back(std::move(img_f32));
     return true;
 }

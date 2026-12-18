@@ -32,6 +32,7 @@ enum resize_algo {
     RESIZE_ALGO_BILINEAR, // stretch to target resolution
     RESIZE_ALGO_BICUBIC, // center-crop when aspect ratio doesn't match
     RESIZE_ALGO_BICUBIC_PILLOW,
+    RESIZE_ALGO_BICUBIC_OPENCV,
     // RESIZE_ALGO_LANCZOS, // TODO
 };
 
@@ -64,6 +65,8 @@ struct clip_hparams {
     resize_algo image_resize_algo = RESIZE_ALGO_BICUBIC;
     pad_style image_resize_pad = PAD_CEIL; // padding style when resizing
     std::array<uint8_t, 3> image_pad_color = {0, 0, 0};
+    bool image_floor_before_align = false;
+    bool image_round_half_even = false;
 
     // (preprocessor) for llava-uhd style models
     std::vector<clip_image_size> image_res_candidates;
