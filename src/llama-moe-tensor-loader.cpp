@@ -54,7 +54,7 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
     };
     // family -> (bytes_per_expert -> 层号升序)
     const uint32_t n_layers = model.hparams.n_layer -
-            (model.arch == LLM_ARCH_QWEN4EXP ? model.hparams.nextn_predict_layers : 0);
+            ((model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) ? model.hparams.nextn_predict_layers : 0);
     for (int il = 0; il < (int) n_layers; ++il) {
         for (int fi = 0; fi < 4; ++fi) {
             const auto * e = model.moe_experts_entry(name_for_visit(fi, il).c_str());
@@ -110,7 +110,7 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
 ggml_tensor * llama_moe_tensor_loader::create(const LLM_TN_IMPL & tensor_name,
                                     const std::initializer_list<int64_t> & dims,
                                     int flags) {
-        if (model.arch == LLM_ARCH_QWEN4EXP &&
+        if ((model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) &&
             tensor_name.bid >= int(model.hparams.n_layer - model.hparams.nextn_predict_layers)) {
             // The draft context uses its own resident expert weights.
             return model.create_tensor(tensor_name, dims, flags);
@@ -205,7 +205,7 @@ void llama_moe_tensor_loader::finish() {
         int overlay_width = 0;
         if (llm_arch_supports_les(model.arch) && dec_enabled &&
             !std::getenv("LLAMA_LES_DECODE_BANK") && shared_prefill) {
-            overlay_width = 512;
+            overlay_width = int(std::min<int64_t>({512, prefill_cap, model.hparams.n_expert}));
             for (int fi = 0; fi < 4; ++fi) for (const auto & kv : groups[fi]) {
                 size_t stride_sum = 0;
                 for (int il : kv.second) stride_sum += tensor_for_visit(fi, il)->nb[2];

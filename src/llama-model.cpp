@@ -182,6 +182,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_glm_dsa(params);
         case LLM_ARCH_MISTRAL4:
             return new llama_model_mistral4(params);
+        case LLM_ARCH_NEMOCHONK:
+            return new llama_model_nemochonk(params);
         case LLM_ARCH_CHATGLM:
             return new llama_model_chatglm(params);
         case LLM_ARCH_GLM4:
@@ -1229,7 +1231,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llm_arch_supports_les(arch)) {
-            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe or inkling2_loop");
+            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe, inkling2_loop or nemochonk");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -1799,18 +1801,22 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
     // gguf 里没有这个专家张量（已剥离），只能用 experts manifest 的形状/类型合成。
     // 必须放在 alloc_only_buft 上：专家内容是 preadv 运行时写入的，不能被 mmap
     // 的文件映射包住（见 create_tensor_own_alloc 的说明）。
-    ggml_backend_dev_t dev = tn.bid == -1
+    ggml_backend_buffer_type_t layer_buft = tn.bid == -1
         ? nullptr
-        : ggml_backend_buft_get_device(pimpl->dev_layer.at(weight_layer_slot(tn.bid)).buft_list->front().second);
+        : pimpl->dev_layer.at(weight_layer_slot(tn.bid)).buft_list->front().second;
+    ggml_backend_dev_t dev = layer_buft ? ggml_backend_buft_get_device(layer_buft) : nullptr;
 
     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
-    if (it == pimpl->alloc_only_buft.end()) {
+    ggml_backend_buffer_type_t target_buft = it != pimpl->alloc_only_buft.end()
+        ? it->second
+        : ((!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) ? ggml_backend_cpu_buffer_type() : nullptr);
+    if (!target_buft) {
         throw std::runtime_error(format(
             "%s: backend has no alloc-only buft, cannot synthesize stripped expert tensor '%s'",
             __func__, tn.str().c_str()));
     }
 
-    return ml.create_tensor_alloc(hparams, it->second, tn.str(), ne, type);
+    return ml.create_tensor_alloc(hparams, target_buft, tn.str(), ne, type);
 }
 
 std::string llama_model::arch_name() const {
@@ -2222,7 +2228,8 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
         return out;
     }
     const int32_t base = moe_decode_window();
-    out.assign((size_t) n_moe, base);
+    const size_t n_slots_layers = std::max<size_t>((size_t) n_moe, (size_t) hparams.n_layer);
+    out.assign(n_slots_layers, base);
     if (base <= 0) {
         return out;                     // 未启用窗口
     }
@@ -2377,7 +2384,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     llama_memory_hybrid::layer_filter_cb filter_attn = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_recr = nullptr;
                     llama_memory_hybrid::layer_filter_cb filter_idx = nullptr;
-                    const bool needs_mem_idx = arch == LLM_ARCH_QWEN4EXP;
+                    const bool needs_mem_idx = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK;
                     if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2_LOOP) {
                         filter_attn = [&](int32_t) { return true; };
                         filter_recr = [&](int32_t) { return true; };
@@ -2760,6 +2767,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_RWKV7:
         case LLM_ARCH_ARWKV7:
         case LLM_ARCH_WAVTOKENIZER_DEC:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_NEMOTRON_H:
         case LLM_ARCH_NEMOTRON_H_MOE:
         case LLM_ARCH_KIMI_LINEAR:

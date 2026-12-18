@@ -1276,6 +1276,13 @@ llm_graph_qkv llm_graph_context::build_qkv(
 }
 
 
+static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float limit) {
+    if (limit > 0.0f) {
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / limit)), limit);
+    }
+    return ggml_relu(ctx, x);
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -1386,7 +1393,7 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
                 cur = ggml_sqr(ctx0, cur);
@@ -1556,7 +1563,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     if (exp_probs_b != nullptr) {
-        selection_probs = ggml_add(ctx0, probs, exp_probs_b);
+        selection_probs = ggml_add(ctx0, hparams.router_bias_on_logits ? logits : probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }
 
@@ -1734,13 +1741,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return out;
     };
 
+#ifdef GGML_USE_METAL
     const bool split_swiglu = !gate_up_exps && gate_exps && up_exps &&
         !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
     const bool split_situ = arch == LLM_ARCH_INKLING2_LOOP && type_op == LLM_FFN_SITU &&
         gate_up_exps && !gate_up_exps_b;
+    const bool split_relu_sqr = arch == LLM_ARCH_NEMOCHONK && type_op == LLM_FFN_RELU_SQR &&
+        !gate_up_exps && !gate_exps && up_exps &&
+        !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
     if (llm_arch_supports_les(arch) && moe_decode_phase && (n_tokens == 1 || late_weights) &&
         moe_slots && !weight_before_ffn && down_exps && !down_exps_b &&
-        (split_swiglu || split_situ) && loras->empty()) {
+        (split_swiglu || split_situ || split_relu_sqr) && loras->empty()) {
         // Only this graph may emit signed readiness IDs; ordinary one-token prefill must not.
         static_assert(sizeof(ggml_map_custom1_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
         static_assert(sizeof(ggml_map_custom2_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
@@ -1767,6 +1778,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
                 auto [gate, up] = split_gate_up(both);
                 hidden = situ(gate, up);
+            } else if (split_relu_sqr) {
+                auto * up = matmul(up_exps, cur);
+                cb(up, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_up" : "ffn_moe_late_up", il);
+                hidden = build_relu_clamp(ctx0, up, hparams.relu_clamp);
+                hidden = ggml_sqr(ctx0, hidden);
             } else {
                 auto * up = matmul(up_exps, cur);
                 auto * gate = matmul(gate_exps, cur);
@@ -1807,6 +1823,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(out, "ffn_moe_out", il);
         return out;
     }
+#endif
 
     if (weight_before_ffn) {
         // repeat cur to [n_embd, n_expert_used, n_tokens]
@@ -1945,7 +1962,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 // TODO: add support for gated squared relu
                 GGML_ABORT("fatal error: gated squared relu not implemented");
             } else {
-                cur = ggml_relu(ctx0, cur);
+                cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cur = ggml_sqr(ctx0, cur);
                 cb(cur, "ffn_moe_relu_sqr", il);
             } break;
@@ -2546,7 +2563,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * sinks,
         ggml_tensor * v_mla, // TODO: remove
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * mask) const {
     GGML_ASSERT(v_mla == nullptr);
 
     if (inp->self_k_rot) {
@@ -2576,7 +2594,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
     }
 
-    const auto & kq_mask = inp->get_kq_mask();
+    ggml_tensor * kq_mask = mask ? mask : inp->get_kq_mask();
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);

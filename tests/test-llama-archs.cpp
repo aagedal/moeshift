@@ -233,6 +233,20 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        std::vector<uint32_t> kv(n_layer), ff(n_layer), ff_exp(n_layer);
+        kv[1] = 1;
+        ff[0] = ff_exp[1] = n_ff;
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,    kv);
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,        ff);
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, ff_exp);
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,             n_head*64);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,     uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,          "logit");
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,            n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,       3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,        true);
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
@@ -386,6 +400,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_STEP35:
         case LLM_ARCH_MISTRAL4:
+        case LLM_ARCH_NEMOCHONK:
             return true;
         default:
             return false;

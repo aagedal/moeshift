@@ -177,6 +177,11 @@ uint32_t llama_hparams::n_embd_r() const {
     // TODO: maybe support other convolution strides than 1
     // NOTE: since the first column of the conv_state is shifted out each time, it's not actually needed
     // Corresponds to Mamba's conv_states size
+    if (ssm_householder_count) {
+        const uint32_t q = ssm_n_group * ssm_d_state;
+        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
+    }
+
     const uint32_t n_conv = (ssm_d_conv > 0 ? ssm_d_conv - 1 : 0) * (ssm_d_inner + 2*ssm_n_group*ssm_d_state);
 
     // PLE conv history needs its own row: Meta splits cache_r_l by head, so a history packed behind the first is unaddressable
@@ -195,6 +200,10 @@ uint32_t llama_hparams::n_embd_s() const {
         // Full recurrent state: head_dim * head_dim * n_head
         // h tensor shape for delta attention: [head_dim, head_dim, n_head]
         return n_embd_head_kda * n_embd_head_kda * n_head();  // 128 * 128 * 32 = 524288
+    }
+
+    if (ssm_householder_count) {
+        return ssm_d_state * ssm_d_state * ssm_n_group;
     }
 
     // corresponds to Mamba's ssm_states size

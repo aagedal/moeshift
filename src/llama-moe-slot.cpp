@@ -766,9 +766,7 @@ install_timing start_demand(
 ) {
 
 #ifndef GGML_USE_METAL
-    GGML_UNUSED(state);
-    GGML_UNUSED(pending);
-    throw std::runtime_error("moeshift: asynchronous expert reads require Metal");
+    return install_pending(state, pending, true);
 #else
     for (const auto & binding : state.dec_bindings) {
         auto * device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(binding.tensor->buffer));
@@ -865,7 +863,7 @@ install_timing start_demand(
             auto & state = layers[il];
             const auto & layer = slot_layers[il];
             // Appended prediction blocks are not executed by the main model.
-            if ((model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) &&
+            if ((model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK) &&
                 il >= model.hparams.n_layer - model.hparams.nextn_predict_layers) {
                 continue;
             }
@@ -878,8 +876,9 @@ install_timing start_demand(
             if (state.bindings.empty()) {
                 continue;
             }
+            const bool nongated_moe = model.arch == LLM_ARCH_NEMOCHONK;
             if (!layer.ffn_down_exps ||
-                (!layer.ffn_gate_up_exps && (!layer.ffn_gate_exps || !layer.ffn_up_exps))) {
+                (!layer.ffn_gate_up_exps && (!layer.ffn_up_exps || (!nongated_moe && !layer.ffn_gate_exps)))) {
                 throw std::runtime_error(format("incomplete MoE slot bindings for layer %zu", il));
             }
 
@@ -893,6 +892,9 @@ install_timing start_demand(
             // 层间互相覆盖（曾经的实际 bug）。
             userdata[il] = { nullptr, (int) il };
             n_enabled++;
+            if (first_moe_layer < 0) {
+                first_moe_layer = (int) il;
+            }
             last_moe_layer = (int) il;
             if (state.pack_ok) {
                 n_pack_ok++;
@@ -1041,9 +1043,10 @@ install_timing start_demand(
                 }
                 decode_window = 0;
             } else {
+                const bool first_dec_pack_ok = first_moe_layer >= 0 && layers[(size_t) first_moe_layer].dec_pack_ok;
                 moe_log("decode-cache: %d 层绑定 decode 张量（每层 %d = cache %d + prefetch %d slot，pack %s）",
                         n_dec, (int) (decode_window + prefetch_slots), (int) decode_window,
-                        (int) prefetch_slots, layers[0].dec_pack_ok ? "ok" : "off");
+                        (int) prefetch_slots, first_dec_pack_ok ? "ok" : "off");
                 if (decode_aliases) {
                     moe_log("loop-cache: %d decode windows for %d visits", n_dec, n_dec + decode_aliases);
                 }
@@ -1468,10 +1471,11 @@ install_timing start_demand(
 
         const int32_t n_moe_layers = model.moe_experts_layer_count();
         const size_t total = (size_t) decode_window * (size_t) n_moe_layers;
+        const size_t sample_pack_bytes = first_moe_layer >= 0 ? layers[(size_t) first_moe_layer].pack_bytes : 0;
         moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer × %d 层 = %zu slots "
                 "(%.0f MiB，与 %d-slot 的 prefill 共享 bank 同处一块 base)",
                 (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
-                (double) total * (double) layers[0].pack_bytes / 1024.0 / 1024.0,
+                (double) total * (double) sample_pack_bytes / 1024.0 / 1024.0,
                 (int) n_slots);
     }
 
@@ -1619,13 +1623,15 @@ install_timing start_demand(
 
     /// 把已打开的 experts fd 的 F_NOCACHE 拨到 `on`。只改缓存行为，不动数据。
     void apply_experts_nocache(bool on) {
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(F_NOCACHE)
         std::lock_guard<std::mutex> lock(fd_mutex);
         for (const auto & kv : fds) {
             if (fcntl(kv.second, F_NOCACHE, on ? 1 : 0) != 0) {
                 moe_log("F_NOCACHE 切换失败: %s", std::strerror(errno));
             }
         }
+#else
+        (void) on;
 #endif
         // 只在每个方向各打一次，避免长会话刷屏。
         static bool logged[2] = { false, false };
@@ -1646,9 +1652,11 @@ install_timing start_demand(
         const int fd = _open(path.c_str(), _O_RDONLY | _O_BINARY);
 #else
         const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if ((prompt_bytes || experts_nocache_desired()) && fcntl(fd, F_NOCACHE, 1) != 0) {
+#ifdef F_NOCACHE
+        if (fd >= 0 && (prompt_bytes || experts_nocache_desired()) && fcntl(fd, F_NOCACHE, 1) != 0) {
             moe_log("F_NOCACHE 设置失败: %s", std::strerror(errno));
         }
+#endif
 #endif
         if (fd < 0) {
             throw std::runtime_error(format("failed to open MoE experts file '%s': %s", path.c_str(), std::strerror(errno)));
@@ -1981,8 +1989,8 @@ install_timing start_demand(
     // The output matrix is in a separate read-only Metal view. While
     // streaming the inner layers we can reuse its budget for read-ahead.
     void resize_prompt(bool ahead) {
-        if (reading_prompt == ahead || !output_buffer) return;
-        auto buffer = layers[0].bindings.front().tensor->buffer;
+        if (reading_prompt == ahead || !output_buffer || first_moe_layer < 0) return;
+        auto buffer = layers[(size_t) first_moe_layer].bindings.front().tensor->buffer;
         auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
         using ranges_fn = bool (*)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t);
         auto ranges = (ranges_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
@@ -2226,10 +2234,10 @@ install_timing start_demand(
         stats.pread_ns.fetch_add(prefill_read_ns, std::memory_order_relaxed);
         stats.n_miss.fetch_add(pending.size(), std::memory_order_relaxed);
         prefill_layer = -1;
-        const bool has_next = layer + 1 < (int) layers.size() && layers[layer + 1].enabled;
-        if (read_next && has_next) {
-            start_prefill_read(layer + 1);
-        } else if (!has_next) {
+        const int next_il = next_moe_layer(layer);
+        if (read_next && next_il >= 0) {
+            start_prefill_read(next_il);
+        } else if (next_il < 0) {
             stop_prefill_read();
         }
         t.wall_ns = now_ns() - start;
@@ -2547,7 +2555,16 @@ install_timing start_demand(
     /// 预读 worker 的子线程调用并读它 → 无同步的并发读写。relaxed 够用：
     /// 只需不撕裂，不依赖可见顺序。
     std::atomic<bool> want_nocache{false};
+    int first_moe_layer = -1;
     int last_moe_layer = -1;
+    int next_moe_layer(int il) const {
+        for (int j = il + 1; j < (int) layers.size(); ++j) {
+            if (layers[(size_t) j].enabled) {
+                return j;
+            }
+        }
+        return -1;
+    }
     uint64_t n_prefill_ubatch = 0;
     uint64_t n_decode_step = 0;
     ubatch_acc cur;
@@ -2912,6 +2929,7 @@ void llama_moe_slot_runtime::set_adaptive_phase(bool decode) {
         std::vector<size_t> offsets, sizes;
         for (const auto & range : ranges) { offsets.push_back(range.first); sizes.push_back(range.second); }
         auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer.first));
+        if (!dev) throw std::runtime_error("adaptive LES cannot release/restore expert Metal memory");
         using ranges_fn = bool (*)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t);
         auto fn = (ranges_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
             "ggml_backend_metal_buffer_active_ranges");
@@ -3133,10 +3151,10 @@ void llama_moe_slot_runtime::process(
         }
         requested[experts[i]] = 1;
     }
-    if (state.prompt_pack && !window_mode && (layer == 0 || (layer == pimpl->last_moe_layer && !pipelined_prefill))) {
+    if (state.prompt_pack && !window_mode && (layer == pimpl->first_moe_layer || (layer == pimpl->last_moe_layer && !pipelined_prefill))) {
         // At both boundaries the previous use of the bank is complete.
         pimpl->stop_prefill_read();
-        pimpl->resize_prompt(layer == 0);
+        pimpl->resize_prompt(layer == pimpl->first_moe_layer);
     }
     if (state.prompt_pack && !window_mode && pipelined_prefill) {
         if (pimpl->prefill_layer != layer) {
@@ -3146,8 +3164,9 @@ void llama_moe_slot_runtime::process(
         pimpl->prefill_reader.join();
         if (!pimpl->prefill_error.empty()) throw std::runtime_error(pimpl->prefill_error);
         pimpl->prefill_layer = -1;
-        if (layer < pimpl->last_moe_layer) {
-            pimpl->start_prefill_read(layer + 1);
+        const int next_il = pimpl->next_moe_layer(layer);
+        if (next_il >= 0) {
+            pimpl->start_prefill_read(next_il);
         } else {
             pimpl->resize_prompt(false);
         }
@@ -3319,14 +3338,15 @@ void llama_moe_slot_runtime::process(
     }
     pimpl->unique_sum.fetch_add(n_unique, std::memory_order_relaxed);
 
-    if (lookahead_step && lookahead_pred) {
+    const int next_il = pimpl->next_moe_layer(layer);
+    if (lookahead_step && lookahead_pred && next_il >= 0) {
         std::vector<int32_t> pred;
         pimpl->read_i32_ids(lookahead_pred, pred);
         // 「缓存 + 预测」的结合点（零 I/O）：把预测留给**目标层**，
         // 它下一步淘汰时可以避开这些条目。不是预读 —— 不读任何字节。
         {
             std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
-            pimpl->predicted[(size_t) layer + 1] = pred;
+            pimpl->predicted[(size_t) next_il] = pred;
         }
         // arm 前先去掉**目标层缓存里已有**的预测专家。
         //
@@ -3337,7 +3357,7 @@ void llama_moe_slot_runtime::process(
         std::vector<int32_t> need_read;
         need_read.reserve(pred.size());
         {
-            auto & tgt = pimpl->decode_state(layer + 1);
+            auto & tgt = pimpl->decode_state(next_il);
             if (&tgt != &state) {
                 std::lock_guard<std::mutex> lk(tgt.mutex);
                 for (int32_t e : pred) {
@@ -3351,22 +3371,22 @@ void llama_moe_slot_runtime::process(
                                                  std::memory_order_relaxed);
 
         if (state.decode_pack && window_mode) {
-            pimpl->demand_next_layer = layer + 1;
+            pimpl->demand_next_layer = next_il;
             pimpl->demand_next = std::move(need_read);
         } else if (!need_read.empty()) {
             if (window_mode && !pending.empty()) {
-                pimpl->demand_next_layer = layer + 1;
+                pimpl->demand_next_layer = next_il;
                 pimpl->demand_next = std::move(need_read);
             } else {
-                pimpl->lookahead.arm(layer + 1, need_read);
+                pimpl->lookahead.arm(next_il, need_read);
             }
         }
         
-        // 记下「给层 layer+1 的预测」，供 layer+1 的扫描记录用。
+        // 记下「给层 next_il 的预测」，供 next_il 的扫描记录用。
         // 注意预测本身是用层 layer 的 hidden 算的（见 qwen35moe.cpp），所以
         // 层 0 永远拿不到预测 —— 预读覆盖率的结构性上界是 39/40。
-        if (pimpl->sweep_fp && layer + 1 < (int) pimpl->sweep_pred.size()) {
-            pimpl->sweep_pred[layer + 1] = pred;
+        if (pimpl->sweep_fp && next_il < (int) pimpl->sweep_pred.size()) {
+            pimpl->sweep_pred[next_il] = pred;
         }
     }
 
@@ -3385,7 +3405,7 @@ void llama_moe_slot_runtime::process(
         pimpl->queue_predictions(pimpl->demand_next_layer, pimpl->demand_next);
     }
 #endif
-    if (!read_pack && pimpl->prefill_data && layer + 1 == (int) pimpl->layers.size()) {
+    if (!read_pack && pimpl->prefill_data && layer == pimpl->last_moe_layer) {
         pimpl->stop_prefill_read();
     }
     pimpl->install_ns.fetch_add(timing.wall_ns, std::memory_order_relaxed);
@@ -3492,7 +3512,7 @@ void llama_moe_slot_runtime::process(
         }
     }
 
-    if (window_mode && layer == 0 && state.protected_cache.enabled() && state.protected_cache.steps % 32 == 0)
+    if (window_mode && layer == pimpl->first_moe_layer && state.protected_cache.enabled() && state.protected_cache.steps % 32 == 0)
         moe_log("protected-cache layer0 step=%llu hits=%llu admissions=%llu recent=%d protected=%d",
             (unsigned long long) state.protected_cache.steps,
             (unsigned long long) state.protected_cache.protected_hits,
